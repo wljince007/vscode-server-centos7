@@ -41,6 +41,8 @@ LIBPATCHELF = $(LIBDIR)/libpatchelf.a
 HEADERS = $(wildcard libfastjson/*.h) $(wildcard libfastjson/*.h)
 CODEBIN = $(BUILDDIR)/code
 CODESRC = $(SRCDIR)/code.c
+CODEPY = $(SRCDIR)/elf_patcher.py
+ELFCORE = $(SRCDIR)/elf_core.py
 
 TOOLCHAIN_DIR = $(BUILDDIR)/toolchain
 CROSS_PREFIX = $(TOOLCHAIN_DIR)/bin/$(TARGET_TRIPLET)-
@@ -73,25 +75,38 @@ $(LIBFASTJSON): $(TOOLCHAIN)
 $(LIBPATCHELF): $(TOOLCHAIN)
 	cd libpatchelf && $(MAKE) clean && $(MAKE) LIBDIR='$(shell realpath $(LIBDIR))' CROSS_PREFIX='$(shell realpath $(CROSS_PREFIX))'
 
+# C版本构建（保留作为备选）
 $(CODEBIN): $(TOOLCHAIN) $(CODESRC) $(HEADERS) $(LIBFASTJSON) $(LIBPATCHELF)
 	$(CROSS_CC) $(CFLAGS) -o $(CODEBIN) $(CODESRC) $(LIBFASTJSON) $(LIBPATCHELF) $(LDFLAGS)
 	$(CROSS_STRIP) --strip-all -R .comment $(CODEBIN)
 
-$(VSCODE_SERVER_TAR): $(VSCODE_DEPS) $(TOOLCHAIN) $(CLI_TAR) $(SRV_TAR) $(CODEBIN)
+# Python版本构建（方案二）
+CODEPY_BIN = $(BUILDDIR)/code-py
+$(CODEPY_BIN): $(CODEPY) $(ELFCORE)
+	@echo "构建Python版本..."
+	@mkdir -p $(BUILDDIR)
+	@cp $(CODEPY) $(CODEPY_BIN)
+	@chmod +x $(CODEPY_BIN)
+	@# 验证Python脚本语法
+	@python3 -m py_compile $(CODEPY) $(ELFCORE) || (echo "Python脚本语法检查失败" && exit 1)
+
+$(VSCODE_SERVER_TAR): $(VSCODE_DEPS) $(TOOLCHAIN) $(CLI_TAR) $(SRV_TAR) $(CODEPY_BIN)
 	rm -rf $(VSCODE_SERVER_DIR) $(BUILDDIR)/cli $(BUILDDIR)/srv
 	mkdir $(VSCODE_SERVER_DIR) $(BUILDDIR)/cli $(BUILDDIR)/srv
 	tar xf $(CLI_TAR) -C $(BUILDDIR)/cli code
-	cp -a $(BUILDDIR)/cli/code "$(VSCODE_SERVER_DIR)/code-$$(cat $(DEPSDIR)/vscode-version.txt)-cli"
-	cp -a $(CODEBIN) "$(VSCODE_SERVER_DIR)/code-$$(cat $(DEPSDIR)/vscode-version.txt)"
-	ln -s "code-$$(cat $(DEPSDIR)/vscode-version.txt)" $(VSCODE_SERVER_DIR)/code-latest
-	tar xf $(SRV_TAR) -C $(BUILDDIR)/srv --strip-components=1
-	mkdir -p "$(VSCODE_SERVER_DIR)/cli/servers/Stable-$$(cat $(DEPSDIR)/vscode-version.txt)"
-	cp -a $(BUILDDIR)/srv "$(VSCODE_SERVER_DIR)/cli/servers/Stable-$$(cat $(DEPSDIR)/vscode-version.txt)/server"
-	mkdir -p $(VSCODE_SERVER_DIR)/gnu
-	if [ -e '$(CROSS_LIB64DIR)' ]; then cp -a '$(CROSS_LIB64DIR)'/. $(VSCODE_SERVER_DIR)/gnu; fi
-	cp -a '$(CROSS_LIBDIR)'/. $(VSCODE_SERVER_DIR)/gnu
-	find $(VSCODE_SERVER_DIR)/gnu -regex '.*\.\(a\|la\|o\|py\|spec\)' -delete
-	mkdir -p $(DISTDIR)
+	VSCODE_COMMIT=$$(cat $(DEPSDIR)/vscode-version.txt); \
+	cp -a $(BUILDDIR)/cli/code "$(VSCODE_SERVER_DIR)/code-$$VSCODE_COMMIT-cli"; \
+	cp -a $(CODEPY_BIN) "$(VSCODE_SERVER_DIR)/code-$$VSCODE_COMMIT"; \
+	cp -a $(ELFCORE) "$(VSCODE_SERVER_DIR)/elf_core.py"; \
+	ln -s "code-$$VSCODE_COMMIT" $(VSCODE_SERVER_DIR)/code-latest; \
+	tar xf $(SRV_TAR) -C $(BUILDDIR)/srv --strip-components=1; \
+	mkdir -p "$(VSCODE_SERVER_DIR)/cli/servers/Stable-$$VSCODE_COMMIT"; \
+	cp -a $(BUILDDIR)/srv "$(VSCODE_SERVER_DIR)/cli/servers/Stable-$$VSCODE_COMMIT/server"; \
+	mkdir -p $(VSCODE_SERVER_DIR)/gnu; \
+	if [ -e '$(CROSS_LIB64DIR)' ]; then cp -a '$(CROSS_LIB64DIR)'/. $(VSCODE_SERVER_DIR)/gnu; fi; \
+	cp -a '$(CROSS_LIBDIR)'/. $(VSCODE_SERVER_DIR)/gnu; \
+	find $(VSCODE_SERVER_DIR)/gnu -regex '.*\.\(a\|la\|o\|py\|spec\)' -delete; \
+	mkdir -p $(DISTDIR); \
 	cd $(BUILDDIR) && tar --owner=0 --group=0 --no-same-owner --no-same-permissions -czf ../$(VSCODE_SERVER_TAR) $(VSCODE_SERVER)
 
 clean_libfastjson:
@@ -109,4 +124,7 @@ clean_deps:
 
 clean_all: clean clean_deps
 
-.PHONY: all code clean clean_libfastjson clean_libpatchelf
+.PHONY: all code code-py clean clean_libfastjson clean_libpatchelf
+
+# 构建Python版本（单独目标）
+code-py: $(CODEPY_BIN)

@@ -19,19 +19,30 @@ A specially patched VS Code Server that runs on RHEL/CentOS 7.
 
 ## Build from Source
 
+### Python 版本（推荐，默认）
+
+本项目已重构为 Python 实现，无需编译 C/C++ 代码。
+
 1. Install YUM dependencies:
 
     ```bash
     sudo scripts/yum-install.sh
     ```
 
-2. Download additional dependencies:
+2. Install Python dependencies:
+
+    ```bash
+    pip3 install -r requirements.txt
+    # 或使用代理: HTTP_PROXY=http://127.0.0.1:47890 pip3 install -r requirements.txt
+    ```
+
+3. Download additional dependencies:
 
     ```bash
     scripts/download-deps.sh
     ```
 
-3. Start the build process:
+4. Start the build process:
 
     ```bash
     make
@@ -51,7 +62,9 @@ A specially patched VS Code Server that runs on RHEL/CentOS 7.
     make ARCH=armhf
     ```
 
-A full build process may take a long time since it involves compiling the glibc and GCC toolchains.
+**Note**: A full build process may take a long time since it involves compiling the glibc and GCC toolchains (for the glibc libraries, not for the patcher itself).
+
+See [PYTHON_BUILD.md](./PYTHON_BUILD.md) for more details about the Python implementation.
 
 
 ## License
