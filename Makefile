@@ -109,4 +109,5 @@ clean_deps:
 
 clean_all: clean clean_deps
 
-.PHONY: all code clean clean_libfastjson clean_libpatchelf
+#.PHONY: all code clean clean_libfastjson clean_libpatchelf
+.PHONY: all code
