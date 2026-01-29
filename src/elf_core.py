@@ -14,7 +14,7 @@ ELF 修补核心逻辑（纯 Python）
 
 import struct
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Iterable
 import os
 import sys
 import argparse
@@ -271,6 +271,13 @@ def patch_file(
         # 写临时文件
         set_interpreter(str(p), str(tmp_path), new_interpreter)
 
+        # 保留原有权限（包括可执行位）
+        try:
+            os.chmod(str(tmp_path), p.stat().st_mode)
+        except OSError:
+            # 权限复制失败不视为致命错误，继续后续替换流程
+            pass
+
         # 原文件 -> 备份，临时 -> 原文件（尽量原子）
         p.replace(bak_path)
         tmp_path.replace(p)
@@ -292,12 +299,28 @@ def patch_file(
         return (False, False, f"修补失败: {e}")
 
 
-def iter_elf_files(root_dir: str):
+def iter_elf_files(root_dir: str, exclude_under: Optional[Iterable[Path]] = None):
     """
     递归遍历 root_dir 下的所有普通文件，过滤出 ELF 文件。
+    如果提供 exclude_under，则会排除这些目录及其所有子目录。
+    典型用法：exclude_under = [Path(new_interpreter).resolve().parent]
     """
     root_path = Path(root_dir)
+    exclude_roots = []
+    if exclude_under:
+        for p in exclude_under:
+            try:
+                exclude_roots.append(Path(p).resolve())
+            except Exception:
+                continue
+
     for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        cur_dir = Path(dirpath).resolve()
+        # 如果当前目录在任一排除根目录之下，则跳过整个子树
+        if any(cur_dir == ex or ex in cur_dir.parents for ex in exclude_roots):
+            dirnames[:] = []
+            continue
+
         # 跳过以 . 开头的隐藏目录，和类似 .git/.cache 这类
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
@@ -309,11 +332,20 @@ def iter_elf_files(root_dir: str):
                 continue
 
 
-def list_interpreters(root_dir: str) -> None:
+def list_interpreters(root_dir: str, new_interpreter: Optional[str] = None) -> None:
     """
     功能 1：递归一个目录下所有 ELF 文件，显示其解释器路径。
+    如果提供 new_interpreter，则会自动排除 new_interpreter 所在目录及其所有父目录，
+    以避免扫描/展示新解释器目录本身。
     """
-    for p in iter_elf_files(root_dir):
+    exclude = None
+    if new_interpreter:
+        try:
+            exclude = [Path(new_interpreter).resolve().parent]
+        except Exception:
+            exclude = None
+
+    for p in iter_elf_files(root_dir, exclude_under=exclude):
         try:
             interp = get_interpreter(str(p))
         except ELFPatchError as e:
@@ -335,7 +367,10 @@ def patch_dir_interpreters(root_dir: str, old_interpreter: str, new_interpreter:
     skipped = 0
     failed = 0
 
-    for p in iter_elf_files(root_dir):
+    # 排除 new_interpreter 所在目录及其所有父目录，避免改到自身/gnu 目录下的解释器
+    exclude = [Path(new_interpreter).resolve().parent]
+
+    for p in iter_elf_files(root_dir, exclude_under=exclude):
         total += 1
         ok, sk, err = patch_file(str(p), old_interpreter, new_interpreter)
         if ok:
@@ -361,10 +396,15 @@ def _main_cli(argv=None) -> int:
        python3 -m elf_core patch DIR OLD_INTERP NEW_INTERP
     """
     parser = argparse.ArgumentParser(description="ELF 解释器路径工具")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd")
 
     p_list = sub.add_parser("list", help="递归列出目录下所有 ELF 的解释器路径")
     p_list.add_argument("dir", help="要遍历的目录")
+    p_list.add_argument(
+        "--new-interp",
+        dest="new_interpreter",
+        help="（可选）新的解释器路径，用于自动排除其所在目录及所有父目录",
+    )
 
     p_patch = sub.add_parser("patch", help="递归修改目录下 ELF 的解释器路径")
     p_patch.add_argument("dir", help="要遍历的目录")
@@ -374,7 +414,7 @@ def _main_cli(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "list":
-        list_interpreters(args.dir)
+        list_interpreters(args.dir, args.new_interpreter)
         return 0
     elif args.cmd == "patch":
         patch_dir_interpreters(args.dir, args.old, args.new)

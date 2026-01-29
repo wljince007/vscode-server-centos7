@@ -29,7 +29,11 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from elf_core import patch_file  # noqa: E402
+from elf_core import (  # noqa: E402
+    patch_file,
+    list_interpreters,
+    patch_dir_interpreters,
+)
 
 # 备份文件扩展名
 BAKEXT = '.patchbak'
@@ -448,7 +452,34 @@ def main() -> None:
     """主函数"""
     global opt_patch_now
     
-    # 初始化路径
+    # 特殊子命令：纯 ELF 工具功能（不依赖 VSCode Server 目录结构）
+    # 用法：
+    #   code-latest --list-elf DIR
+    #   code-latest --patch-elf DIR OLD_INTERP NEW_INTERP
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--list-elf", "--patch-elf"):
+        cmd = sys.argv[1]
+        if cmd == "--list-elf":
+            if len(sys.argv) < 3:
+                print("用法: code --list-elf DIR", file=sys.stderr)
+                raise SystemExit(1)
+            # 如果已经在 VSCode Server 目录中使用，可以自动利用 glibc_interp_new 进行排除
+            # 否则退化为不过滤（与 elf_core 默认行为一致）
+            try:
+                # 尝试初始化路径获取 glibc_interp_new（不要求成功）
+                setup_paths()
+                list_interpreters(sys.argv[2], glibc_interp_new)
+            except Exception:
+                list_interpreters(sys.argv[2], None)
+            raise SystemExit(0)
+        elif cmd == "--patch-elf":
+            if len(sys.argv) < 5:
+                print("用法: code --patch-elf DIR OLD_INTERP NEW_INTERP", file=sys.stderr)
+                raise SystemExit(1)
+            # patch_dir_interpreters 内部会自动排除 NEW_INTERP 的所有父目录
+            patch_dir_interpreters(sys.argv[2], sys.argv[3], sys.argv[4])
+            raise SystemExit(0)
+
+    # 初始化路径（VSCode Server 场景）
     try:
         setup_paths()
     except Exception as e:
