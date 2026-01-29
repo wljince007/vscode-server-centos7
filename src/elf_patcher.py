@@ -473,10 +473,11 @@ def main() -> None:
             raise SystemExit(0)
         elif cmd == "--patch-elf":
             if len(sys.argv) < 5:
-                print("用法: code --patch-elf DIR OLD_INTERP NEW_INTERP", file=sys.stderr)
+                print("用法: code --patch-elf DIR OLD_INTERP NEW_INTERP [--no-backup]", file=sys.stderr)
                 raise SystemExit(1)
             # patch_dir_interpreters 内部会自动排除 NEW_INTERP 的所有父目录
-            patch_dir_interpreters(sys.argv[2], sys.argv[3], sys.argv[4])
+            create_backup = "--no-backup" not in sys.argv
+            patch_dir_interpreters(sys.argv[2], sys.argv[3], sys.argv[4], create_backup=create_backup)
             raise SystemExit(0)
 
     # 初始化路径（VSCode Server 场景）

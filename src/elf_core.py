@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-ELF 修补核心逻辑（纯 Python）
+这是使用Cursor的auto模型生成的修改elf的工具，提交了几次会话，大致用了5$
+ELF 修补核心逻辑（使用 pyelftools 库）
 
 提供能力：
 - 判断是否 ELF
 - 读取 PT_INTERP（解释器路径）
 - 写入新的解释器路径（支持更长路径：将字符串追加到文件末尾，并更新 PT_INTERP Program Header）
-- 对单个文件执行“临时文件写入 -> 原文件备份 -> 原子替换”的修补流程
+- 对单个文件执行"临时文件写入 -> 原文件备份 -> 原子替换"的修补流程
 
 说明：
-- `pyelftools` 主要用于解析，不包含稳定的“写回”API；这里直接按 ELF 规范修改二进制。
+- 使用 `pyelftools` 进行 ELF 解析和读取
+- 写入操作仍需要直接操作二进制（pyelftools 不提供写入 API）
 """
 
 import struct
@@ -19,12 +21,20 @@ import os
 import sys
 import argparse
 
+try:
+    from elftools.elf.elffile import ELFFile
+    from elftools.elf.segments import Segment
+except ImportError:
+    raise ImportError("需要安装 pyelftools: pip install pyelftools")
+
 
 class ELFPatchError(Exception):
     """ELF 修补相关错误"""
+    pass
 
 
 def is_elf_file(path: str) -> bool:
+    """检查文件是否为 ELF 格式"""
     try:
         with open(path, "rb") as f:
             return f.read(4) == b"\x7fELF"
@@ -32,191 +42,90 @@ def is_elf_file(path: str) -> bool:
         return False
 
 
-def _elf_endian_and_class(data: bytes) -> Tuple[str, int]:
-    if len(data) < 16 or data[0:4] != b"\x7fELF":
-        raise ELFPatchError("不是ELF文件")
-
-    ei_class = data[4]  # 1=32, 2=64
-    ei_data = data[5]   # 1=little, 2=big
-
-    if ei_class not in (1, 2):
-        raise ELFPatchError(f"未知ELF类: {ei_class}")
-    if ei_data == 1:
-        endian = "<"
-    elif ei_data == 2:
-        endian = ">"
-    else:
-        raise ELFPatchError(f"未知ELF字节序: {ei_data}")
-    return endian, ei_class
-
-
-def _read_ehdr_phinfo(data: bytes) -> Tuple[int, int, int, int]:
-    """
-    返回 (phoff, phentsize, phnum, ei_class)
-    """
-    endian, ei_class = _elf_endian_and_class(data)
-
-    if ei_class == 1:
-        # Elf32_Ehdr
-        # e_phoff at 28 (uint32), e_ehsize at 40, e_phentsize at 42, e_phnum at 44
-        e_phoff = struct.unpack_from(endian + "I", data, 28)[0]
-        e_phentsize = struct.unpack_from(endian + "H", data, 42)[0]
-        e_phnum = struct.unpack_from(endian + "H", data, 44)[0]
-        e_ehsize = struct.unpack_from(endian + "H", data, 40)[0]
-    else:
-        # Elf64_Ehdr
-        # e_phoff at 32 (uint64), e_ehsize at 52, e_phentsize at 54, e_phnum at 56
-        e_phoff = struct.unpack_from(endian + "Q", data, 32)[0]
-        e_phentsize = struct.unpack_from(endian + "H", data, 54)[0]
-        e_phnum = struct.unpack_from(endian + "H", data, 56)[0]
-        e_ehsize = struct.unpack_from(endian + "H", data, 52)[0]
-
-    if e_phoff == 0 or e_phnum == 0:
-        raise ELFPatchError("ELF没有Program Header Table")
-
-    if e_phentsize == 0:
-        raise ELFPatchError("ELF Program Header entry size 为 0")
-
-    if len(data) < e_ehsize:
-        raise ELFPatchError("ELF header 不完整")
-
-    return int(e_phoff), int(e_phentsize), int(e_phnum), int(ei_class)
-
-
-def _iter_phdrs(data: bytes):
-    """
-    迭代 program headers，yield (index, p_type, fields_dict, endian, ei_class, entry_offset)
-    """
-    endian, ei_class = _elf_endian_and_class(data)
-    phoff, phentsize, phnum, _ = _read_ehdr_phinfo(data)
-
-    for i in range(phnum):
-        off = phoff + i * phentsize
-        if off + phentsize > len(data):
-            raise ELFPatchError("Program Header Table 超出文件范围")
-
-        if ei_class == 1:
-            # Elf32_Phdr: 8 * uint32
-            (p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align) = struct.unpack_from(
-                endian + "IIIIIIII", data, off
-            )
-            yield i, int(p_type), {
-                "p_offset": int(p_offset),
-                "p_filesz": int(p_filesz),
-                "p_memsz": int(p_memsz),
-                "p_flags": int(p_flags),
-                "p_align": int(p_align),
-            }, endian, ei_class, off
-        else:
-            # Elf64_Phdr: p_type(u32), p_flags(u32), then 6 * u64
-            (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align) = struct.unpack_from(
-                endian + "IIQQQQQQ", data, off
-            )
-            yield i, int(p_type), {
-                "p_offset": int(p_offset),
-                "p_filesz": int(p_filesz),
-                "p_memsz": int(p_memsz),
-                "p_flags": int(p_flags),
-                "p_align": int(p_align),
-            }, endian, ei_class, off
-
-
-def _write_phdr_interp(data: bytearray, entry_offset: int, endian: str, ei_class: int, new_offset: int, new_size: int) -> None:
-    """
-    覆写 PT_INTERP 对应 program header 的 offset/filesz/memsz。
-    其余字段保持不变。
-    """
-    if ei_class == 1:
-        # 读出原 entry，改三项后写回
-        (p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align) = struct.unpack_from(
-            endian + "IIIIIIII", data, entry_offset
-        )
-        packed = struct.pack(
-            endian + "IIIIIIII",
-            int(p_type),
-            int(new_offset),
-            int(p_vaddr),
-            int(p_paddr),
-            int(new_size),
-            int(new_size),
-            int(p_flags),
-            int(p_align),
-        )
-        data[entry_offset:entry_offset + len(packed)] = packed
-    else:
-        (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align) = struct.unpack_from(
-            endian + "IIQQQQQQ", data, entry_offset
-        )
-        packed = struct.pack(
-            endian + "IIQQQQQQ",
-            int(p_type),
-            int(p_flags),
-            int(new_offset),
-            int(p_vaddr),
-            int(p_paddr),
-            int(new_size),
-            int(new_size),
-            int(p_align),
-        )
-        data[entry_offset:entry_offset + len(packed)] = packed
-
-
 def get_interpreter(path: str) -> Optional[str]:
     """
     获取 ELF 的解释器路径（PT_INTERP），静态链接/无 PT_INTERP 时返回 None。
+    使用 pyelftools 库实现。
     """
     try:
         with open(path, "rb") as f:
-            data = f.read()
-
-        for _, p_type, fields, _, _, _ in _iter_phdrs(data):
-            # PT_INTERP = 3
-            if p_type != 3:
-                continue
-            off = fields["p_offset"]
-            siz = fields["p_filesz"]
-            if off + siz > len(data):
-                raise ELFPatchError("PT_INTERP 超出文件范围")
-            raw = data[off:off + siz]
-            return raw.split(b"\x00", 1)[0].decode("utf-8", errors="strict")
-        return None
+            elf = ELFFile(f)
+            
+            # 遍历所有段，查找 PT_INTERP
+            for segment in elf.iter_segments():
+                if segment.header.p_type == 'PT_INTERP':
+                    # 读取解释器字符串
+                    interp_data = segment.data()
+                    if interp_data:
+                        interp_str = interp_data.rstrip(b'\x00').decode('utf-8', errors='strict')
+                        return interp_str
+            return None
     except ELFPatchError:
         raise
     except Exception as e:
         raise ELFPatchError(f"读取ELF解释器失败 {path}: {e}") from e
 
-
 def set_interpreter(input_path: str, output_path: str, new_interpreter: str) -> None:
     """
     将 input_path 的 PT_INTERP 覆盖为 new_interpreter，并写入到 output_path。
 
-    通过“追加字符串到文件末尾 + 更新 PT_INTERP program header”实现，
-    支持 new_interpreter 变长（比旧值更长也可以）。
+    使用 patchelf 命令行工具（开源库）实现，避免自己实现二进制写入逻辑。
+    如果 patchelf 不可用，会抛出异常。
     """
+    import subprocess
+    import shutil
+    
+    # 查找 patchelf 命令
+    patchelf_cmd = None
+    for cmd in ['./patchelf', '/usr/bin/patchelf', '/usr/local/bin/patchelf']:
+        if shutil.which(cmd):
+            patchelf_cmd = cmd
+            print(f"patchelf_cmd:{patchelf_cmd}")
+            break
+    
+    if not patchelf_cmd:
+        raise ELFPatchError(
+            f"未找到 patchelf 命令。请安装 patchelf: "
+            f"yum install patchelf 或从 https://github.com/NixOS/patchelf 编译安装"
+        )
+    
     try:
-        with open(input_path, "rb") as f:
-            data = bytearray(f.read())
-
-        interp_entry = None
-        for _, p_type, fields, endian, ei_class, entry_off in _iter_phdrs(bytes(data)):
-            if p_type == 3:  # PT_INTERP
-                interp_entry = (endian, ei_class, entry_off, fields)
-                break
-
-        if interp_entry is None:
-            raise ELFPatchError(f"文件没有PT_INTERP段（可能是静态链接）: {input_path}")
-
-        new_blob = new_interpreter.encode("utf-8") + b"\x00"
-        new_offset = len(data)
-        data.extend(new_blob)
-
-        endian, ei_class, entry_off, _fields = interp_entry
-        _write_phdr_interp(data, entry_off, endian, ei_class, new_offset, len(new_blob))
-
-        with open(output_path, "wb") as out:
-            out.write(data)
-    except ELFPatchError:
-        raise
+        # 如果输出路径和输入路径相同，先复制到临时文件
+        if input_path == output_path:
+            import tempfile
+            tmp_file = tempfile.NamedTemporaryFile(delete=False, dir=os.path.dirname(output_path))
+            tmp_path = tmp_file.name
+            tmp_file.close()
+            shutil.copy2(input_path, tmp_path)
+            input_for_patchelf = tmp_path
+        else:
+            # 先复制输入文件到输出路径
+            shutil.copy2(input_path, output_path)
+            input_for_patchelf = output_path
+            tmp_path = None
+        
+        # 使用 patchelf 设置解释器
+        # patchelf --set-interpreter <new_interpreter> <file>
+        result = subprocess.run(
+            [patchelf_cmd, '--set-interpreter', new_interpreter, input_for_patchelf]
+        )
+        
+        if result.returncode != 0:
+            error_msg = result.stderr.strip() if result.stderr else result.stdout.strip()
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise ELFPatchError(f"patchelf 执行失败: {error_msg}")
+        
+        # 如果使用了临时文件，移动到最终位置
+        if tmp_path:
+            if os.path.exists(output_path):
+                os.unlink(output_path)
+            os.rename(tmp_path, output_path)
+            
+    except subprocess.CalledProcessError as e:
+        raise ELFPatchError(f"patchelf 执行失败: {e}") from e
+    except FileNotFoundError:
+        raise ELFPatchError(f"未找到 patchelf 命令: {patchelf_cmd}")
     except Exception as e:
         raise ELFPatchError(f"设置ELF解释器失败 {input_path}: {e}") from e
 
@@ -228,9 +137,13 @@ def patch_file(
     *,
     backup_ext: str = ".patchbak",
     tmp_ext: str = ".patchtmp",
+    create_backup: bool = True,
 ) -> Tuple[bool, bool, Optional[str]]:
     """
     修补单个 ELF 文件（对齐 code.c 的行为）。
+
+    参数:
+    - create_backup: 是否创建备份文件（默认 True）
 
     返回值：(success, skipped, error)
     - success: 成功修补
@@ -254,13 +167,14 @@ def patch_file(
             return (False, True, None)
 
         d = p.parent
-        tmp_path = d / f".{p.name}{tmp_ext}"
-        bak_path = d / f".{p.name}{backup_ext}"
+        tmp_path = Path(d / f".{p.name}{tmp_ext}")
+        bak_path = Path(d / f".{p.name}{backup_ext}") if create_backup else None
 
         # 若存在备份，先恢复（可能上次失败）
-        if bak_path.exists():
+        if create_backup and bak_path and bak_path.exists():
             bak_path.replace(p)
-
+        
+        # 使用 pyelftools 读取当前解释器
         current = get_interpreter(str(p))
         if current is None:
             return (False, True, None)
@@ -268,19 +182,27 @@ def patch_file(
         if current != old_interpreter:
             return (False, True, None)
 
+        # 先保存原文件的权限（在替换之前）
+        original_mode = p.stat().st_mode
+        
         # 写临时文件
         set_interpreter(str(p), str(tmp_path), new_interpreter)
 
         # 保留原有权限（包括可执行位）
         try:
-            os.chmod(str(tmp_path), p.stat().st_mode)
+            os.chmod(str(tmp_path), original_mode)
         except OSError:
             # 权限复制失败不视为致命错误，继续后续替换流程
             pass
 
-        # 原文件 -> 备份，临时 -> 原文件（尽量原子）
-        p.replace(bak_path)
-        tmp_path.replace(p)
+        # 根据是否创建备份来决定替换方式
+        if create_backup and bak_path:
+            # 原文件 -> 备份，临时 -> 原文件（尽量原子）
+            p.replace(bak_path)
+            tmp_path.replace(p)
+        else:
+            # 不创建备份，直接替换：临时文件 -> 原文件位置
+            tmp_path.replace(p)
 
         return (True, False, None)
     except ELFPatchError as e:
@@ -357,10 +279,13 @@ def list_interpreters(root_dir: str, new_interpreter: Optional[str] = None) -> N
             print(f"{p}: {interp}")
 
 
-def patch_dir_interpreters(root_dir: str, old_interpreter: str, new_interpreter: str) -> None:
+def patch_dir_interpreters(root_dir: str, old_interpreter: str, new_interpreter: str, create_backup: bool = True) -> None:
     """
     功能 2：递归一个目录下所有 ELF 文件，修改其解释器路径：
     仅当当前解释器 == old_interpreter 时才会修改。
+    
+    参数:
+    - create_backup: 是否创建备份文件（默认 True）
     """
     total = 0
     patched = 0
@@ -372,7 +297,7 @@ def patch_dir_interpreters(root_dir: str, old_interpreter: str, new_interpreter:
 
     for p in iter_elf_files(root_dir, exclude_under=exclude):
         total += 1
-        ok, sk, err = patch_file(str(p), old_interpreter, new_interpreter)
+        ok, sk, err = patch_file(str(p), old_interpreter, new_interpreter, create_backup=create_backup)
         if ok:
             patched += 1
             print(f"PATCHED: {p}")
@@ -410,14 +335,23 @@ def _main_cli(argv=None) -> int:
     p_patch.add_argument("dir", help="要遍历的目录")
     p_patch.add_argument("old", help="旧的解释器路径（仅匹配此路径的 ELF 会被修改）")
     p_patch.add_argument("new", help="新的解释器路径")
+    p_patch.add_argument(
+        "--backup",
+        action="store_true",
+        help="不创建备份文件（默认会创建 .patchbak 备份文件）",
+    )
 
     args = parser.parse_args(argv)
 
+
     if args.cmd == "list":
+        print(f"args.dir:{args.dir}, args.new_interpreter:{args.new_interpreter}")
         list_interpreters(args.dir, args.new_interpreter)
         return 0
     elif args.cmd == "patch":
-        patch_dir_interpreters(args.dir, args.old, args.new)
+        create_backup = args.backup
+        print(f"args.dir:{args.dir}, args.old:{args.old}, args.new:{args.new}, create_backup:{create_backup}")
+        patch_dir_interpreters(args.dir, args.old, args.new, create_backup=create_backup)
         return 0
 
     parser.print_help()
@@ -426,4 +360,3 @@ def _main_cli(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(_main_cli())
-

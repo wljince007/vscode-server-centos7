@@ -7,6 +7,9 @@
 ### 系统依赖
 - Python 3.6 或更高版本
 - pip（Python 包管理器）
+- **patchelf** 命令行工具（必需，用于修改 ELF 解释器路径）
+  - CentOS/RHEL: `yum install patchelf` 或从源码编译
+  - 源码: https://github.com/NixOS/patchelf
 
 ### Python 包依赖
 - `pyelftools==0.32` - ELF 文件解析库
